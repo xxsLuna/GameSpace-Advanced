@@ -112,6 +112,16 @@ class BurnInGuard @Inject constructor(
     @Volatile
     private var lastTouch = SystemClock.elapsedRealtime()
 
+    /**
+     * The power key during the guard is unmistakable user intent to take the
+     * screen back: release instead of letting the re-blank invariant fight the
+     * framework's brightness re-apply after unlock.
+     */
+    private var screenOffReceiver: BroadcastReceiver? = null
+
+    @Volatile
+    private var releasingBySystemOff = false
+
     private val watchdog = Runnable {
         Log.i(TAG, "watchdog: releasing the guard after max lock time")
         deactivate()
@@ -211,6 +221,22 @@ class BurnInGuard @Inject constructor(
         guarded = true
         val mode = preferredMode.coerceIn(MODE_OVERLAY, MODE_BACKLIGHT)
 
+        if (screenOffReceiver == null) {
+            screenOffReceiver = object : BroadcastReceiver() {
+                override fun onReceive(context: Context?, intent: Intent?) {
+                    if (guarded) {
+                        Log.i(TAG, "screen switched off while guarding; releasing")
+                        releasingBySystemOff = true
+                        deactivate()
+                    }
+                }
+            }
+            context.registerReceiver(
+                screenOffReceiver,
+                IntentFilter(Intent.ACTION_SCREEN_OFF)
+            )
+        }
+
         val lockWindow = LockWindow(mode) { deactivate() }
         lockWindow.show()
         window = lockWindow
@@ -242,28 +268,40 @@ class BurnInGuard @Inject constructor(
 
     private fun deactivateOnMain() {
         handler.removeCallbacks(watchdog)
+        screenOffReceiver?.let { runCatching { context.unregisterReceiver(it) } }
+        screenOffReceiver = null
         if (!guarded) return
         guarded = false
         window?.dismiss()
         window = null
         lastTouch = SystemClock.elapsedRealtime()
         backlightExec.execute { backlight.restore() }
+        // If the release was triggered by the screen switching off (power key
+        // during the guard), the user just asked for a dark screen: restoring
+        // the node/clocks is right, but waking the panel back up would undo
+        // their intent and re-black would fight the framework. Skip the
+        // wake insurance entirely; the next wake lets the system pipeline
+        // apply the restored brightness on its own.
+        val byUserOff = releasingBySystemOff
+        releasingBySystemOff = false
         ioScope.launch {
             clocks.restore()
             refresh.restore()
-            // Make the system retake and re-assert panel control. If the
-            // screen state machine ever went OFF/DOZE while we held the node,
-            // this is the only thing that visibly brings the picture back
-            // (a bare node write stays stale), and re-writing the user's own
-            // brightness setting makes the display pipeline push the node
-            // again even when everything reports "awake but dark". Both are
-            // no-ops in the normal path.
-            RootShell.exec("input keyevent 224") // KEYCODE_WAKEUP
-            RootShell.settingsGet("system", "screen_brightness")?.let {
-                RootShell.exec("settings put system screen_brightness $it")
+            if (!byUserOff) {
+                // Make the system retake and re-assert panel control. If the
+                // screen state machine ever went OFF/DOZE while we held the
+                // node, this is the only thing that visibly brings the picture
+                // back (a bare node write stays stale), and re-writing the
+                // user's own brightness setting makes the display pipeline
+                // push the node again even when everything reports "awake but
+                // dark". Both are no-ops in the normal path.
+                RootShell.exec("input keyevent 224") // KEYCODE_WAKEUP
+                RootShell.settingsGet("system", "screen_brightness")?.let {
+                    RootShell.exec("settings put system screen_brightness $it")
+                }
             }
         }
-        Log.i(TAG, "burn-in guard released")
+        Log.i(TAG, "burn-in guard released${if (byUserOff) " (screen off)" else ""}")
     }
 
     // ------------------------------------------------------------ lock window
