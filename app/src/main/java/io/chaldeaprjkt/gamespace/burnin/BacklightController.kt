@@ -75,12 +75,25 @@ class BacklightController {
 
     /**
      * Caches the current brightness and writes 0 (verified by read-back).
+     * If the panel is already darker than the preview level (system screen
+     * timeout fired first), the user's own brightness setting is cached
+     * instead of the near-zero node value, so unlocking can never "restore"
+     * a black panel.
      * @return true when the panel actually went dark (else caller falls back).
      */
     fun turnOff(): Boolean {
         val node = node ?: return false
         val original = RootShell.readNode(node) ?: return false
-        originalValue = original
+        val lit = original.toIntOrNull()
+        originalValue = if (lit != null && lit >= previewLevel) {
+            original
+        } else {
+            RootShell.settingsGet("system", "screen_brightness")
+                ?.toIntOrNull()
+                ?.coerceIn(previewLevel, maxBrightness)
+                ?.toString()
+                ?: (maxBrightness / 2).toString()
+        }
         if (!RootShell.writeNode(node, "0")) {
             originalValue = null
             return false

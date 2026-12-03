@@ -21,6 +21,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
+import android.os.PowerManager
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
 import android.os.BatteryManager
@@ -84,6 +85,7 @@ class BurnInGuard @Inject constructor(
     // panel stuck at the wrong level.
     private val backlightExec = Executors.newSingleThreadExecutor()
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
+    private val power = context.getSystemService(Context.POWER_SERVICE) as PowerManager
 
     private val backlight = BacklightController()
     private val clocks = ClockLimiter()
@@ -123,14 +125,27 @@ class BurnInGuard @Inject constructor(
             // power service clock; if even that dump is unreadable we have no
             // signal and must not auto-activate while someone is playing.
             var clockMisses = 0
-            while (isActive && clockMisses < 3) {
+            while (isActive) {
                 delay(IDLE_POLL_MS)
                 val minutes = settings.idleMinutes
                 if (minutes > 0 && settings.mode > 0 && !guarded) {
+                    if (!power.isInteractive) {
+                        // The screen is already off (timeout fired first): the
+                        // panel is doing its job, the fallback clock is gone
+                        // from the dump too, and the guard must not arm a
+                        // black-on-black state. Re-arm for the next wake.
+                        lastTouch = SystemClock.elapsedRealtime()
+                        clockMisses = 0
+                        continue
+                    }
                     if (!watcherLive) {
                         val act = PowerActivityClock.lastUserActivityElapsed()
                         if (act == null) {
                             clockMisses++
+                            if (clockMisses >= 3) {
+                                Log.i(TAG, "idle clock unreadable while awake; auto-entry stays off")
+                                break
+                            }
                             continue
                         }
                         if (act > lastTouch) lastTouch = act
@@ -170,6 +185,14 @@ class BurnInGuard @Inject constructor(
 
     private fun activateOnMain(preferredMode: Int) {
         if (guarded || !sessionActive) return
+        if (!power.isInteractive) {
+            // The panel is already asleep (screen timeout fired first): the
+            // guard would only capture brightness 0, and unlocking it would
+            // "restore" a black screen. Re-arm the idle clock instead.
+            lastTouch = SystemClock.elapsedRealtime()
+            Log.i(TAG, "screen already asleep; guard activation skipped")
+            return
+        }
         guarded = true
         val mode = preferredMode.coerceIn(MODE_OVERLAY, MODE_BACKLIGHT)
 
@@ -213,6 +236,12 @@ class BurnInGuard @Inject constructor(
         ioScope.launch {
             clocks.restore()
             refresh.restore()
+            // Safety net: if the system screen state ever drifted to off
+            // while we held the panel, waking it is the only thing that
+            // brings the picture back (a bare brightness write is not enough).
+            if (!power.isInteractive) {
+                RootShell.exec("input keyevent 224") // KEYCODE_WAKEUP
+            }
         }
         Log.i(TAG, "burn-in guard released")
     }
@@ -302,6 +331,10 @@ class BurnInGuard @Inject constructor(
             }
             scrim = root
             root.isClickable = true
+            // The unlock ring scales up to 2.5x its layout size on drag;
+            // without this the parents clip the overhanging (bottom) half.
+            root.clipChildren = false
+            content.clipChildren = false
             root.setBackgroundColor(
                 if (mode == MODE_BACKLIGHT) Color.TRANSPARENT else overlayColor()
             )
