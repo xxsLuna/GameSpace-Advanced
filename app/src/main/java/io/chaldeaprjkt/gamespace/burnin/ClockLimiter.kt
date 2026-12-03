@@ -20,17 +20,51 @@ import android.util.Log
 /**
  * AP (CPU/GPU) power saving: lowers the frequency ceilings of all cpufreq
  * policies and of any discoverable GPU frequency node while the guard is
- * active, then restores the exact original values on release.
+ * active, then restores exactly what was changed on release.
  *
- * CPU:   /sys/devices/system/cpu/cpuN/cpufreq/scaling_max_freq
+ * CPU:   /sys/devices/system/cpu/cpufreq/policyN/scaling_max_freq
+ *        (cpuN/cpufreq/... only when no policy nodes exist: they are the same
+ *        files on shared-frequency clusters and would only duplicate the work)
  * GPU:   /sys/class/devfreq/...gpu.../max_freq (Qualcomm),
  *        /sys/kernel/gpu/gpu_max_clock (MTK),
  *        /sys/class/kgsl/kgsl-3d0/max_gpuclk (older Qualcomm)
  *
+ * Three practical problems are handled:
+ *  - Floor rejection: a target below the cluster's hardware floor (20% of a
+ *    2 GHz cluster is below the 500/774 MHz MTK floors) is rejected with
+ *    EINVAL, so the target is clamped to the node's current scaling_min_freq
+ *    (or the GPU's gpu_min_clock).
+ *  - Vendor reverts: MTK PowerHal pushes scaling_max_freq back to the maximum
+ *    while a game is in the foreground, so every write is verified with a
+ *    read-back.
+ *  - MTK PPM fallback: when a verified write was reverted and the MediaTek
+ *    PPM interface exists, the cap is applied through
+ *    /proc/ppm/policy/hard_userlimit_max_cpu_freq. That interface takes the
+ *    cluster id plus an exact DVFS-table frequency and survives PowerHal.
+ *
  * Nodes that refuse a write (read-only or unsupported) are skipped silently.
  */
 class ClockLimiter {
-    private val saved = mutableMapOf<String, String>()
+
+    /** One applied change with the way to undo exactly that one. */
+    private interface Undo {
+        fun restore()
+    }
+
+    private class SysfsUndo(private val path: String, private val original: String) : Undo {
+        override fun restore() {
+            RootShell.writeNode(path, original)
+        }
+    }
+
+    /** Clears a hard_userlimit cluster cap (default state is "no cap"). */
+    private class PpmUndo(private val cluster: Int) : Undo {
+        override fun restore() {
+            RootShell.exec("echo \"$cluster -1\" > $PPM_FILE")
+        }
+    }
+
+    private val changes = mutableListOf<Undo>()
 
     // Enumeration goes through root: app domains are SELinux-restricted on
     // parts of sysfs (and the sysfs layout differs wildly between vendors),
@@ -45,10 +79,11 @@ class ClockLimiter {
     private fun cpuNodes(): List<String> =
         glob(
             listOf(
-                "/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq",
                 "/sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq",
             )
-        ).distinct()
+        ).distinct().ifEmpty {
+            glob(listOf("/sys/devices/system/cpu/cpu[0-9]*/cpufreq/scaling_max_freq")).distinct()
+        }
 
     private fun gpuNodes(): List<String> =
         glob(
@@ -60,29 +95,79 @@ class ClockLimiter {
             )
         ).distinct()
 
+    /** Maps policyN (ascending) to a PPM cluster id; PPM numbers clusters, not policies. */
+    private fun ppmCluster(path: String): Int? {
+        val match = Regex("policy(\\d+)").find(path) ?: return null
+        val policies = glob(listOf("/sys/devices/system/cpu/cpufreq/policy*/scaling_max_freq"))
+            .distinct()
+            .sortedBy { Regex("policy(\\d+)").find(it)?.groupValues?.get(1)?.toIntOrNull() ?: 0 }
+        val index = policies.indexOf(path)
+        return index.takeIf { it >= 0 }
+    }
+
+    private fun ppmAvailable(): Boolean =
+        glob(listOf(PPM_FILE)).isNotEmpty()
+
+    /** Smallest table frequency that still caps at or above [target] (PPM takes exact values). */
+    private fun tableFrequency(policyDir: String, target: Long): Long? {
+        val values = RootShell.readNode("$policyDir/scaling_available_frequencies")
+            ?.split(Regex("\\s+"))
+            ?.mapNotNull { it.toLongOrNull() }
+            .orEmpty()
+        return values.filter { it >= target }.minOrNull()
+            ?: values.filter { it <= target }.maxOrNull()
+    }
+
     /**
      * Caps every discovered clock node at [percent] of its current maximum.
      * Blocking: call on an IO thread.
      */
     fun limit(percent: Int) {
         val pct = percent.coerceIn(20, 100)
+        val ppmReady = ppmAvailable()
         (cpuNodes() + gpuNodes()).forEach { path ->
             val current = RootShell.readNode(path)?.trim()?.toLongOrNull() ?: return@forEach
-            saved[path] = current.toString()
-            val target = (current * pct / 100).coerceAtLeast(1)
-            if (!RootShell.writeNode(path, target.toString())) {
-                Log.w(TAG, "write failed for $path")
+            val dir = path.substringBeforeLast('/')
+            // The vendor floor: writing below it fails with EINVAL. CPU policies
+            // expose scaling_min_freq, MTK GPU nodes gpu_min_clock (same unit).
+            val floor = RootShell.readNode("$dir/scaling_min_freq")?.trim()?.toLongOrNull()
+                ?: RootShell.readNode("$dir/gpu_min_clock")?.trim()?.toLongOrNull()
+                ?: 1
+            val target = (current * pct / 100).coerceAtLeast(floor)
+
+            RootShell.writeNode(path, target.toString())
+            val readBack = RootShell.readNode(path)?.trim()?.toLongOrNull()
+            if (readBack != null && readBack != current) {
+                changes += SysfsUndo(path, current.toString())
+                return@forEach
             }
+
+            // Reverted by a vendor power HAL (or rejected): try the MTK PPM
+            // hard user limit, which PowerHal itself must respect.
+            val cluster = ppmCluster(path)
+            if (ppmReady && cluster != null) {
+                val table = tableFrequency(dir, target)
+                if (table != null &&
+                    RootShell.exec("echo \"$cluster $table\" > $PPM_FILE")?.exitCode == 0 &&
+                    RootShell.readNode(path)?.trim()?.toLongOrNull() == table
+                ) {
+                    changes += PpmUndo(cluster)
+                    Log.i(TAG, "$path capped to $table via PPM cluster $cluster")
+                    return@forEach
+                }
+            }
+            Log.w(TAG, "write failed for $path (target $target, still $current)")
         }
     }
 
-    /** Restores every node touched by [limit] (blocking, IO thread). */
+    /** Restores everything [limit] actually changed (blocking, IO thread). */
     fun restore() {
-        saved.forEach { (path, value) -> RootShell.writeNode(path, value) }
-        saved.clear()
+        changes.forEach { runCatching { it.restore() } }
+        changes.clear()
     }
 
     companion object {
         private const val TAG = "GameSpaceClocks"
+        private const val PPM_FILE = "/proc/ppm/policy/hard_userlimit_max_cpu_freq"
     }
 }

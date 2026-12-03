@@ -34,6 +34,9 @@ class BacklightController {
     private val node: String?
     private val maxBrightness: Int
 
+    /** Dim panel level for the touch preview of mode 2 (~6% of maximum). */
+    val previewLevel: Int
+
     init {
         // Discovery itself must run as root: an app-domain process cannot even
         // list /sys/class/leds (SELinux sysfs_leds), so directory enumeration
@@ -52,11 +55,21 @@ class BacklightController {
         maxBrightness = node
             ?.let { RootShell.readNode(it.substringBeforeLast('/') + "/max_brightness") }
             ?.toIntOrNull() ?: 255
-        Log.i(TAG, "backlight node=$node max=$maxBrightness")
+        previewLevel = (maxBrightness / 16).coerceIn(1, maxBrightness)
+        Log.i(TAG, "backlight node=$node max=$maxBrightness preview=$previewLevel")
     }
 
     /** True when a writable brightness node was found on this device. */
     fun isSupported(): Boolean = node != null
+
+    /**
+     * Drives the panel to an arbitrary level while the guard holds it (used by
+     * the touch preview). No effect once [restore] has handed the node back.
+     */
+    fun setLevel(value: Int): Boolean {
+        val node = node ?: return false
+        return RootShell.writeNode(node, value.coerceIn(0, maxBrightness).toString())
+    }
 
     private var originalValue: String? = null
 

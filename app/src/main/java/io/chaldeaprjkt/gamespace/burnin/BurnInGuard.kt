@@ -50,6 +50,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Random
+import java.util.concurrent.Executors
 import javax.inject.Inject
 import javax.inject.Singleton
 
@@ -63,10 +64,13 @@ import javax.inject.Singleton
  * the content position jittering every minute to spread pixel wear.
  * Mode 2 (Xiaomi style): the same touch-swallowing window but transparent,
  * while the panel backlight is driven to 0 through root; when the node cannot
- * be written it transparently degrades into mode 1.
+ * be written it transparently degrades into mode 1. A touch during mode 2
+ * briefly brightens the panel to a dim preview level (clock/ring faintly
+ * visible) and the panel goes dark again a few seconds later.
  *
- * Release paths: lock-handle drag-out, volume double-press / long press, five
- * quick taps, the game bar tile toggle, session end, or the watchdog timeout.
+ * Release paths: press-and-drag growth of the center ring (plain taps never
+ * unlock), volume double-press / long press, the game bar tile toggle,
+ * session end, or the watchdog timeout.
  */
 @Singleton
 class BurnInGuard @Inject constructor(
@@ -75,6 +79,10 @@ class BurnInGuard @Inject constructor(
 ) {
     private val handler = Handler(Looper.getMainLooper())
     private val ioScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    // Every backlight write goes through this one thread so a preview level,
+    // a re-blank and the final restore can never interleave and leave the
+    // panel stuck at the wrong level.
+    private val backlightExec = Executors.newSingleThreadExecutor()
     private val windowManager = context.getSystemService(Context.WINDOW_SERVICE) as WindowManager
 
     private val backlight = BacklightController()
@@ -170,8 +178,15 @@ class BurnInGuard @Inject constructor(
         window = lockWindow
 
         if (mode == MODE_BACKLIGHT) {
-            ioScope.launch {
-                if (!backlight.turnOff()) {
+            backlightExec.execute {
+                if (backlight.turnOff()) {
+                    handler.post {
+                        // The window may already be gone (instant unlock): in
+                        // that case the restore ran too, so put the panel back.
+                        if (guarded) window?.confirmBacklight()
+                        else backlight.restore()
+                    }
+                } else {
                     Log.w(TAG, "backlight node unusable, falling back to overlay mode")
                     handler.post { window?.switchToOverlayLook() }
                 }
@@ -194,8 +209,8 @@ class BurnInGuard @Inject constructor(
         window?.dismiss()
         window = null
         lastTouch = SystemClock.elapsedRealtime()
+        backlightExec.execute { backlight.restore() }
         ioScope.launch {
-            backlight.restore()
             clocks.restore()
             refresh.restore()
         }
@@ -235,8 +250,35 @@ class BurnInGuard @Inject constructor(
         }
 
         private var lastVolumePressAt = 0L
-        private var taps = 0
-        private var firstTapAt = 0L
+
+        /** Set once the mode 2 backlight-off is confirmed; enables the preview. */
+        private var backlightOn = false
+        private var previewLit = false
+        private val previewOff = Runnable {
+            if (!previewLit) return@Runnable
+            previewLit = false
+            if (backlightOn) backlightExec.execute { backlight.setLevel(0) }
+        }
+
+        fun confirmBacklight() {
+            backlightOn = true
+        }
+
+        /**
+         * Any touch during mode 2 lights the panel at the dim preview level
+         * (the clock/ring become faintly visible) and re-blanks it a few
+         * seconds after the last touch. Touches never unlock anything.
+         */
+        private fun onScreenTouch() {
+            if (!backlightOn) return
+            if (!previewLit) {
+                previewLit = true
+                val level = backlight.previewLevel
+                backlightExec.execute { backlight.setLevel(level) }
+            }
+            handler.removeCallbacks(previewOff)
+            handler.postDelayed(previewOff, PREVIEW_MS)
+        }
 
         @SuppressLint("ClickableViewAccessibility")
         fun show() {
@@ -252,8 +294,8 @@ class BurnInGuard @Inject constructor(
                 }
 
                 override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
-                    if (ev.action == MotionEvent.ACTION_UP) {
-                        handleTap()
+                    when (ev.actionMasked) {
+                        MotionEvent.ACTION_DOWN, MotionEvent.ACTION_MOVE -> onScreenTouch()
                     }
                     return super.dispatchTouchEvent(ev)
                 }
@@ -329,6 +371,8 @@ class BurnInGuard @Inject constructor(
 
         fun dismiss() {
             handler.removeCallbacks(jitter)
+            handler.removeCallbacks(previewOff)
+            previewLit = false
             batteryReceiver?.let { runCatching { context.unregisterReceiver(it) } }
             batteryReceiver = null
             if (added) runCatching { windowManager.removeView(scrim) }
@@ -348,49 +392,58 @@ class BurnInGuard @Inject constructor(
             LinearLayout.LayoutParams.WRAP_CONTENT,
         ).apply { gravity = Gravity.CENTER_HORIZONTAL }
 
-        /** Ring with a draggable lock handle: drag it out to unlock. */
+        /**
+         * Center ring: pressing it and dragging grows it exactly by the drag
+         * distance (1 px moved = 1 px larger ring). Once it reaches
+         * [UNLOCK_SCALE] times its base size the lock releases right there,
+         * mid-drag. A plain tap (no drag) never unlocks.
+         */
         @SuppressLint("ClickableViewAccessibility")
         private fun createRing(): View {
-            val ringSize = dp(80)
-            val radius = dp(32).toFloat()
+            val ringSize = dp(88)
             val ring = FrameLayout(context)
             ring.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.TRANSPARENT)
-                setStroke(dp(2), Color.rgb(90, 90, 90))
+                setColor(Color.argb(28, 255, 255, 255))
+                setStroke(dp(3), Color.rgb(120, 120, 120))
             }
-            val handle = ImageView(context).apply {
-                setImageResource(R.drawable.ic_burnin)
-                setColorFilter(Color.rgb(140, 140, 140))
-            }
-            val handleSize = dp(44)
             ring.addView(
-                handle,
-                FrameLayout.LayoutParams(handleSize, handleSize, Gravity.CENTER)
+                ImageView(context).apply {
+                    setImageResource(R.drawable.ic_burnin)
+                    setColorFilter(Color.rgb(150, 150, 150))
+                },
+                FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
             )
             var dragging = false
-            var baseX = 0f
-            var baseY = 0f
-            handle.setOnTouchListener { v, ev ->
-                when (ev.action) {
+            var startX = 0f
+            var startY = 0f
+            ring.setOnTouchListener { v, ev ->
+                when (ev.actionMasked) {
                     MotionEvent.ACTION_DOWN -> {
                         dragging = true
-                        baseX = v.translationX
-                        baseY = v.translationY
+                        startX = ev.rawX
+                        startY = ev.rawY
                         true
                     }
                     MotionEvent.ACTION_MOVE -> if (dragging) {
-                        v.translationX =
-                            (baseX + ev.x - ring.width / 2f).coerceIn(-radius, radius)
-                        v.translationY =
-                            (baseY + ev.y - ring.height / 2f).coerceIn(-radius, radius)
+                        val drag = Math.hypot(
+                            (ev.rawX - startX).toDouble(),
+                            (ev.rawY - startY).toDouble()
+                        ).toFloat()
+                        val scale = (1f + drag / ringSize).coerceAtMost(UNLOCK_SCALE)
+                        v.scaleX = scale
+                        v.scaleY = scale
+                        if (scale >= UNLOCK_SCALE) {
+                            dragging = false
+                            v.scaleX = 1f
+                            v.scaleY = 1f
+                            onUnlock()
+                        }
                         true
                     } else false
                     MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                         dragging = false
-                        val distance = Math.hypot(v.translationX.toDouble(), v.translationY.toDouble())
-                        v.animate().translationX(0f).translationY(0f).setDuration(120).start()
-                        if (distance > radius) onUnlock()
+                        v.animate().scaleX(1f).scaleY(1f).setDuration(150).start()
                         true
                     }
                     else -> false
@@ -419,18 +472,6 @@ class BurnInGuard @Inject constructor(
             }
         }
 
-        private fun handleTap() {
-            val now = SystemClock.elapsedRealtime()
-            if (now - firstTapAt > TAP_WINDOW_MS) {
-                taps = 0
-                firstTapAt = now
-            }
-            taps++
-            if (taps >= TAPS_TO_UNLOCK) {
-                taps = 0
-                onUnlock()
-            }
-        }
     }
 
     private var watcher: IdleInputWatcher? = IdleInputWatcher(context) {
@@ -445,7 +486,9 @@ class BurnInGuard @Inject constructor(
         private const val IDLE_POLL_MS = 5_000L
         private const val DOUBLE_PRESS_MS = 500L
         private const val LONG_PRESS_MS = 800L
-        private const val TAP_WINDOW_MS = 2_000L
-        private const val TAPS_TO_UNLOCK = 5
+        /** How long the mode 2 touch preview keeps the panel dimly lit. */
+        private const val PREVIEW_MS = 5_000L
+        /** Ring growth at which the drag-unlock fires (2.5x base size). */
+        private const val UNLOCK_SCALE = 2.5f
     }
 }
