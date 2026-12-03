@@ -62,6 +62,9 @@ class GameBarService : Hilt_GameBarService() {
     @Inject
     lateinit var danmakuService: DanmakuService
 
+    @Inject
+    lateinit var burnInGuard: io.chaldeaprjkt.gamespace.burnin.BurnInGuard
+
     private val wm by lazy { getSystemService(WINDOW_SERVICE) as WindowManager }
     private val handler by lazy { Handler(Looper.getMainLooper()) }
 
@@ -149,6 +152,14 @@ class GameBarService : Hilt_GameBarService() {
         menuSwitcher = rootBarView.findViewById(R.id.action_menu_switcher)!!
         menuSwitcher.alpha = appSettings.menuOpacity / 100f
         danmakuService.init()
+        // Keep the handle clickable while the burn-in guard overlay (same
+        // window type) is on screen: re-adding lifts it back above the guard,
+        // so the panel — and the screen-protection tile — stays reachable.
+        burnInGuard.onWindowShown = {
+            if (::rootBarView.isInitialized && rootBarView.isAttachedToWindow) {
+                updateRootBarView()
+            }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -169,6 +180,7 @@ class GameBarService : Hilt_GameBarService() {
     }
 
     override fun onDestroy() {
+        burnInGuard.onWindowShown = null
         onGameLeave()
         danmakuService.destroy()
         super.onDestroy()
@@ -379,6 +391,11 @@ class GameBarService : Hilt_GameBarService() {
     private fun screenshotButton() {
         val actionScreenshot = rootBarView.findViewById<ImageButton>(R.id.action_screenshot)!!
         actionScreenshot.alpha = appSettings.menuOpacity / 100f
+        // Screenshots go through the same SystemUI RecordingService as the
+        // recorder: without com.android.systemui.permission.SCREEN_RECORDING
+        // (module installs cannot have it) the callback never arrives and the
+        // bar would stay alpha 0 forever after a tap. Degrade: hide the button.
+        screenUtils.recorder ?: run { actionScreenshot.isVisible = false; return }
         actionScreenshot.setOnClickListener {
             takeShot()
         }

@@ -101,6 +101,14 @@ class BurnInGuard @Inject constructor(
     private var sessionActive = false
     private var idleJob: Job? = null
 
+    /**
+     * Hook the game bar installs so its handle stays clickable while the
+     * guard overlay (same window type, added later) is on screen: the guard
+     * fires this after its window is shown and the bar re-adds itself on top.
+     */
+    @Volatile
+    var onWindowShown: (() -> Unit)? = null
+
     @Volatile
     private var lastTouch = SystemClock.elapsedRealtime()
 
@@ -128,7 +136,14 @@ class BurnInGuard @Inject constructor(
             while (isActive) {
                 delay(IDLE_POLL_MS)
                 val minutes = settings.idleMinutes
-                if (minutes > 0 && settings.mode > 0 && !guarded) {
+                if (guarded) {
+                    // The display stack can rewrite the brightness node behind
+                    // our back (power key cycle, brightness re-apply). While we
+                    // hold the guard outside a preview, node == 0 must hold.
+                    if (window?.shouldReblack() == true) {
+                        backlightExec.execute { backlight.setLevel(0) }
+                    }
+                } else if (minutes > 0 && settings.mode > 0) {
                     if (!power.isInteractive) {
                         // The screen is already off (timeout fired first): the
                         // panel is doing its job, the fallback clock is gone
@@ -236,11 +251,16 @@ class BurnInGuard @Inject constructor(
         ioScope.launch {
             clocks.restore()
             refresh.restore()
-            // Safety net: if the system screen state ever drifted to off
-            // while we held the panel, waking it is the only thing that
-            // brings the picture back (a bare brightness write is not enough).
-            if (!power.isInteractive) {
-                RootShell.exec("input keyevent 224") // KEYCODE_WAKEUP
+            // Make the system retake and re-assert panel control. If the
+            // screen state machine ever went OFF/DOZE while we held the node,
+            // this is the only thing that visibly brings the picture back
+            // (a bare node write stays stale), and re-writing the user's own
+            // brightness setting makes the display pipeline push the node
+            // again even when everything reports "awake but dark". Both are
+            // no-ops in the normal path.
+            RootShell.exec("input keyevent 224") // KEYCODE_WAKEUP
+            RootShell.settingsGet("system", "screen_brightness")?.let {
+                RootShell.exec("settings put system screen_brightness $it")
             }
         }
         Log.i(TAG, "burn-in guard released")
@@ -292,6 +312,9 @@ class BurnInGuard @Inject constructor(
         fun confirmBacklight() {
             backlightOn = true
         }
+
+        /** True while we own the dark panel and no preview is running. */
+        fun shouldReblack(): Boolean = backlightOn && added && !previewLit
 
         /**
          * Any touch during mode 2 lights the panel at the dim preview level
@@ -385,6 +408,10 @@ class BurnInGuard @Inject constructor(
                 added = true
                 root.isFocusableInTouchMode = true
                 root.requestFocus()
+                // Same window type as the game bar handle: we were added last,
+                // so we are on top of it. Let the bar lift itself back above
+                // us, or the tile could not turn the guard off again.
+                onWindowShown?.invoke()
             } catch (e: Exception) {
                 Log.e(TAG, "cannot add the overlay window", e)
                 added = false
