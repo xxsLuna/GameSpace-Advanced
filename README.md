@@ -69,6 +69,21 @@ adb reboot
 >
 > (레코드가 정리된 뒤 재부팅하면 시스템 디렉터리 스캔도 정상 통과합니다.)
 
+## 왜 루트를 쓰는가 (rootless 불가 판정, begonia 실측)
+
+앱을 `priv_app`로 설치하고 Magisk `sepolicy.rule`(런타임 allow 주입) + 부팅 시 노드
+chmod를 줄여 보면 루트 없이 백라이트/클럭 쓰기가 될 것 같지만, 실측 결과 **불가**입니다:
+카테고리 없는 `priv_app:s0` 컨텍스트에서는 쓰기가 성공하지만, 실제 앱은 zygote가 uid별로
+짜주는 MLS 카테고리(`priv_app:s0:cXXX,cYYY`)를 항상 지니며, 커널의
+`mlsconstrain appdomain`이 "카테고리 있는 주체의 s0 파일 쓰기"를 **permissive와 무관하게**
+막습니다. mlsconstrain은 컴파일된 정책이라 Magisk의 런타임 정책 패치(allow 벡터만 수정
+가능)로 우회할 수 없고, 노드 라벨을 앱 카테고리로 맞추면 반대로 s0에서 쓰는 lights
+HAL이 막힙니다. ROM sepolicy 재빌드 영역이므로 모듈 범위 밖입니다.
+따라서 서명 권한으로 바꿀 수 있는 부분(`dumpsys power` 폴백 → `MONITOR_INPUT`,
+주사율 settings → `WRITE_SETTINGS`, 타임아웃 갱신 → `USER_ACTIVITY`)만 API로 옮기고,
+sysfs/PPM 쓰기는 계속 `su`를 씁니다 — Magisk 앱에서 GameSpace를 "항상 허용"으로
+지정하면 더 이상 알림이 뜨지 않습니다.
+
 ## 문제 복구
 
 - **부트루프**: 안전 모드(부팅 중 볼륨 아래 유지)로 진입하거나, 복구모드/adb에서
