@@ -21,6 +21,7 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.graphics.Color
+import android.graphics.Outline
 import android.os.PowerManager
 import android.graphics.PixelFormat
 import android.graphics.drawable.GradientDrawable
@@ -35,6 +36,7 @@ import android.view.Gravity
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewOutlineProvider
 import android.view.WindowManager
 import android.widget.FrameLayout
 import android.widget.ImageView
@@ -440,13 +442,13 @@ class BurnInGuard @Inject constructor(
             val clock = TextClock(context).apply {
                 setFormat24Hour("kk:mm")
                 setFormat12Hour("kk:mm")
-                setTextColor(Color.rgb(170, 170, 170))
+                setTextColor(Color.rgb(235, 235, 235))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 34f)
             }
             content.addView(clock, matchWrap())
 
             val battery = TextView(context).apply {
-                setTextColor(Color.rgb(150, 150, 150))
+                setTextColor(Color.rgb(215, 215, 215))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
                 gravity = Gravity.CENTER
                 setPadding(0, dp(2), 0, dp(10))
@@ -542,13 +544,18 @@ class BurnInGuard @Inject constructor(
             val ring = FrameLayout(context)
             ring.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(28, 255, 255, 255))
-                setStroke(dp(3), Color.rgb(120, 120, 120))
+                setColor(Color.argb(30, 255, 255, 255))
+                // The ring is the unlock affordance: keep its outline clearly
+                // readable (especially in the dim mode 2 preview) so the app
+                // icon reads as content INSIDE the circle, not as the circle.
+                setStroke(dp(4), Color.rgb(215, 215, 215))
             }
             ring.addView(
                 ImageView(context).apply {
                     // The running game's launcher icon, so the ring reads as
                     // "the lock on this game"; gray guard mark as fallback.
+                    // Clearly smaller than the ring (clipped to a disc) so it
+                    // sits inside the circle instead of becoming the circle.
                     val gameIcon = try {
                         sessionPackage?.let { context.packageManager.getApplicationIcon(it) }
                     } catch (e: Exception) {
@@ -556,12 +563,18 @@ class BurnInGuard @Inject constructor(
                     }
                     if (gameIcon != null) {
                         setImageDrawable(gameIcon)
+                        clipToOutline = true
+                        outlineProvider = object : ViewOutlineProvider() {
+                            override fun getOutline(view: View, outline: Outline) {
+                                outline.setOval(0, 0, view.width, view.height)
+                            }
+                        }
                     } else {
                         setImageResource(R.drawable.ic_burnin)
                         setColorFilter(Color.rgb(150, 150, 150))
                     }
                 },
-                FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(56), dp(56), Gravity.CENTER)
             )
             var dragging = false
             var startX = 0f
