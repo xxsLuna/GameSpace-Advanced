@@ -94,12 +94,13 @@ class BacklightController {
                 ?.toString()
                 ?: (maxBrightness / 2).toString()
         }
-        // The write must stick. A release re-asserts framework brightness
-        // (WAKEUP + re-writing screen_brightness), so activating moments
-        // after unlocking can race the display pipeline re-applying its
-        // level over our zero — measured on begonia as a one-off "node
-        // unusable" fallback 3 s after a release. A few quick retries settle
-        // that window; a node that stays lit past them is genuinely hostile.
+        // The write must stick. Besides a genuinely hostile node, two
+        // transient conditions can bounce the zero back at us: the display
+        // pipeline re-applying its brightness level (a release re-asserts it
+        // via WAKEUP + re-writing screen_brightness, so activating moments
+        // after unlocking can collide), and a momentary su hiccup. A few
+        // quick retries ride out both; a node that stays lit past them
+        // falls back to mode 1.
         repeat(3) { attempt ->
             if (RootShell.writeNode(node, "0") &&
                 (RootShell.readNode(node)?.toIntOrNull() ?: -1) == 0
