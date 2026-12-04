@@ -110,7 +110,7 @@ class BurnInGuard @Inject constructor(
     var onWindowShown: (() -> Unit)? = null
 
     @Volatile
-    private var lastTouch = SystemClock.elapsedRealtime()
+    private var lastTouch = SystemClock.uptimeMillis()
 
     /**
      * The power key during the guard is unmistakable user intent to take the
@@ -132,7 +132,7 @@ class BurnInGuard @Inject constructor(
     /** Called by SessionService once the game bar is up: arms the idle timer. */
     fun onSessionStarted() {
         sessionActive = true
-        lastTouch = SystemClock.elapsedRealtime()
+        lastTouch = SystemClock.uptimeMillis()
         val watcherLive = watcher?.start() == true
         if (!watcherLive) {
             Log.i(TAG, "input monitor unavailable; idle clock falls back to dumpsys power")
@@ -159,12 +159,12 @@ class BurnInGuard @Inject constructor(
                         // panel is doing its job, the fallback clock is gone
                         // from the dump too, and the guard must not arm a
                         // black-on-black state. Re-arm for the next wake.
-                        lastTouch = SystemClock.elapsedRealtime()
+                        lastTouch = SystemClock.uptimeMillis()
                         clockMisses = 0
                         continue
                     }
                     if (!watcherLive) {
-                        val act = PowerActivityClock.lastUserActivityElapsed()
+                        val act = PowerActivityClock.lastUserActivityUptime()
                         if (act == null) {
                             clockMisses++
                             if (clockMisses >= 3) {
@@ -175,7 +175,7 @@ class BurnInGuard @Inject constructor(
                         }
                         if (act > lastTouch) lastTouch = act
                     }
-                    if (SystemClock.elapsedRealtime() - lastTouch >= minutes * 60_000L) {
+                    if (SystemClock.uptimeMillis() - lastTouch >= minutes * 60_000L) {
                         activate(settings.mode)
                     }
                 }
@@ -214,7 +214,7 @@ class BurnInGuard @Inject constructor(
             // The panel is already asleep (screen timeout fired first): the
             // guard would only capture brightness 0, and unlocking it would
             // "restore" a black screen. Re-arm the idle clock instead.
-            lastTouch = SystemClock.elapsedRealtime()
+            lastTouch = SystemClock.uptimeMillis()
             Log.i(TAG, "screen already asleep; guard activation skipped")
             return
         }
@@ -274,7 +274,7 @@ class BurnInGuard @Inject constructor(
         guarded = false
         window?.dismiss()
         window = null
-        lastTouch = SystemClock.elapsedRealtime()
+        lastTouch = SystemClock.uptimeMillis()
         backlightExec.execute { backlight.restore() }
         // If the release was triggered by the screen switching off (power key
         // during the guard), the user just asked for a dark screen: restoring
@@ -288,6 +288,13 @@ class BurnInGuard @Inject constructor(
             clocks.restore()
             refresh.restore()
             if (!byUserOff) {
+                // Our KEEP_SCREEN_ON window was the only thing holding the
+                // system inactivity timer at bay; if its countdown expired
+                // while we held the screen (the user came back minutes after
+                // the auto-entry), removing the window lets the dim->sleep
+                // chain run immediately and the screen dies seconds after the
+                // release. userActivity() restarts that countdown from now.
+                refreshSystemInactivity()
                 // Make the system retake and re-assert panel control. If the
                 // screen state machine ever went OFF/DOZE while we held the
                 // node, this is the only thing that visibly brings the picture
@@ -302,6 +309,38 @@ class BurnInGuard @Inject constructor(
             }
         }
         Log.i(TAG, "burn-in guard released${if (byUserOff) " (screen off)" else ""}")
+    }
+
+    /**
+     * Restart the framework user-inactivity countdown through
+     * PowerManager.userActivity (signature USER_ACTIVITY) so releasing the
+     * guard cannot land inside an already-expired screen timeout: the guard's
+     * KEEP_SCREEN_ON was the only thing holding that timer, and its removal
+     * would otherwise run the dim->sleep chain seconds later. Hidden public
+     * API, reached by reflection like the rest of the hidden surface here;
+     * constants: USER_ACTIVITY_EVENT_OTHER = 1, USER_ACTIVITY_FLAG_NO_DELAY = 1.
+     */
+    private fun refreshSystemInactivity() {
+        try {
+            PowerManager::class.java
+                .getMethod(
+                    "userActivity",
+                    Long::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType,
+                    Int::class.javaPrimitiveType
+                )
+                .invoke(power, SystemClock.uptimeMillis(), 1, 1)
+            Log.i(TAG, "system inactivity clock refreshed on release")
+            return
+        } catch (t: Throwable) {
+            Log.i(TAG, "userActivity unavailable (${t.cause?.javaClass?.simpleName ?: t.javaClass.simpleName}); injecting a no-op key")
+        }
+        // USER_ACTIVITY is signature|privileged: until the updated privapp
+        // whitelist reaches the device (reflash + reboot), refresh through the
+        // input pipeline instead. KEYCODE_BOOKMARK (142) is consumed nowhere
+        // (no dialog even) yet still counts as user activity — measured on
+        // begonia: the system inactivity stamp moves, nothing else reacts.
+        RootShell.exec("input keyevent 142")
     }
 
     // ------------------------------------------------------------ lock window
@@ -555,7 +594,7 @@ class BurnInGuard @Inject constructor(
         }
 
         private fun handleVolumeKey(event: KeyEvent) {
-            val now = SystemClock.elapsedRealtime()
+            val now = SystemClock.uptimeMillis()
             when (event.action) {
                 KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
                     if (now - lastVolumePressAt <= DOUBLE_PRESS_MS) {
@@ -573,7 +612,7 @@ class BurnInGuard @Inject constructor(
     }
 
     private var watcher: IdleInputWatcher? = IdleInputWatcher(context) {
-        lastTouch = SystemClock.elapsedRealtime()
+        lastTouch = SystemClock.uptimeMillis()
     }
 
     companion object {

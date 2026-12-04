@@ -17,20 +17,30 @@ package io.chaldeaprjkt.gamespace.burnin
 
 /**
  * Fallback user-activity source for the idle timer. The preferred one is the
- * InputManager gesture monitor, but MONITOR_INPUT is signature-only: a module
- * installed app outside the system uid never gets it. PowerManagerService
- * already tracks the last real user activity (touch/key) and exposes it in
- * its dump as an elapsed-realtime timestamp. The dump has to come through
- * root: a non-DUMP caller only receives the sanitized dump without the
- * activity lines.
+ * InputManager gesture monitor, but MONITOR_INPUT has not been grantable on
+ * module installs so far, and PowerManagerService already tracks the last
+ * real user activity (touch/key) and exposes it in its dump. The dump has to
+ * come through root: a non-DUMP caller only receives the sanitized dump
+ * without the activity lines.
+ *
+ * The dumped stamp is in the SystemClock.uptimeMillis() domain (deep sleep is
+ * not counted) — measured on begonia: while awake it advances 1:1 with wall
+ * time and jumps to "now" (uptime base) on any injected touch or key, while
+ * elapsedRealtime() sits hours ahead by the accumulated suspend time. The
+ * idle timer therefore runs entirely in the uptime domain: comparing this
+ * against an elapsedRealtime() stamp would reject every touch as "stale" on
+ * any device that has ever suspended.
  */
 object PowerActivityClock {
 
-    private val lineRegex = Regex("mLastUserActivityTime\\(excludingAttention\\)=(\\d+)")
+    // Raw stamp and the attention-excluded variant both carry the value;
+    // different ROMs print one or the other.
+    private val lineRegex =
+        Regex("mLastUserActivityTime(?:NoChangeLights)?(?:\\(excludingAttention\\))?=(\\d+)")
 
-    /** @return last user activity as SystemClock.elapsedRealtime(), or null. */
-    fun lastUserActivityElapsed(): Long? =
-        RootShell.exec("dumpsys power | grep -m2 mLastUserActivityTime")
+    /** @return last user activity as SystemClock.uptimeMillis(), or null. */
+    fun lastUserActivityUptime(): Long? =
+        RootShell.exec("dumpsys power | grep -m4 mLastUserActivityTime")
             ?.stdout
             ?.let { dump ->
                 lineRegex.findAll(dump)
