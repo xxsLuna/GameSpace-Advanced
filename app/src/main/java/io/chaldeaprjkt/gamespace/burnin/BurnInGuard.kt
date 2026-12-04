@@ -50,7 +50,6 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
-import java.util.Random
 import java.util.concurrent.Executors
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -61,8 +60,9 @@ import javax.inject.Singleton
  * ServiceViewEntryPoint) so no extra foreground service is needed.
  *
  * Mode 1 (Galaxy style): a full-screen black TYPE_APPLICATION_OVERLAY scrim
- * with a dim clock/battery/lock ring at the center, the screen kept awake, and
- * the content position jittering every minute to spread pixel wear.
+ * with a dim clock/battery(with charging mark)/lock ring parked dead-center —
+ * the readout never moves while locked — the ring carrying the running game's
+ * icon, and the screen kept awake.
  * Mode 2 (Xiaomi style): the same touch-swallowing window but transparent,
  * while the panel backlight is driven to 0 through root; when the node cannot
  * be written it transparently degrades into mode 1. A touch during mode 2
@@ -100,6 +100,13 @@ class BurnInGuard @Inject constructor(
     private var window: LockWindow? = null
     private var sessionActive = false
     private var idleJob: Job? = null
+
+    /**
+     * The game the session holds (set by SessionService); its launcher icon is
+     * drawn inside the lock ring. Null until a session names a package.
+     */
+    @Volatile
+    var sessionPackage: String? = null
 
     /**
      * Hook the game bar installs so its handle stays clickable while the
@@ -186,6 +193,7 @@ class BurnInGuard @Inject constructor(
     /** Called by SessionService on teardown: releases everything. */
     fun onSessionEnded() {
         sessionActive = false
+        sessionPackage = null
         idleJob?.cancel()
         idleJob = null
         watcher?.stop()
@@ -365,16 +373,6 @@ class BurnInGuard @Inject constructor(
         private var batteryReceiver: BroadcastReceiver? = null
         private var added = false
 
-        private val jitter = object : Runnable {
-            private val random = Random()
-            override fun run() {
-                val spread = dp(48)
-                content.translationX = (random.nextInt(2 * spread + 1) - spread).toFloat()
-                content.translationY = (random.nextInt(2 * spread + 1) - spread).toFloat()
-                handler.postDelayed(this, JITTER_MS)
-            }
-        }
-
         private var lastVolumePressAt = 0L
 
         /** Set once the mode 2 backlight-off is confirmed; enables the preview. */
@@ -498,16 +496,19 @@ class BurnInGuard @Inject constructor(
                 override fun onReceive(c: Context?, i: Intent?) {
                     val level = i?.getIntExtra(BatteryManager.EXTRA_LEVEL, -1) ?: -1
                     val scale = i?.getIntExtra(BatteryManager.EXTRA_SCALE, 100) ?: 100
-                    if (level >= 0) battery.text = "${level * 100 / scale}%"
+                    if (level >= 0) {
+                        val pct = level * 100 / scale
+                        val charging =
+                            (i?.getIntExtra(BatteryManager.EXTRA_PLUGGED, 0) ?: 0) != 0
+                        battery.text = if (charging) "$pct% ⚡" else "$pct%"
+                    }
                 }
             }.also {
                 context.registerReceiver(it, IntentFilter(Intent.ACTION_BATTERY_CHANGED))
             }
-            handler.postDelayed(jitter, JITTER_MS)
         }
 
         fun dismiss() {
-            handler.removeCallbacks(jitter)
             handler.removeCallbacks(previewOff)
             previewLit = false
             batteryReceiver?.let { runCatching { context.unregisterReceiver(it) } }
@@ -546,10 +547,21 @@ class BurnInGuard @Inject constructor(
             }
             ring.addView(
                 ImageView(context).apply {
-                    setImageResource(R.drawable.ic_burnin)
-                    setColorFilter(Color.rgb(150, 150, 150))
+                    // The running game's launcher icon, so the ring reads as
+                    // "the lock on this game"; gray guard mark as fallback.
+                    val gameIcon = try {
+                        sessionPackage?.let { context.packageManager.getApplicationIcon(it) }
+                    } catch (e: Exception) {
+                        null
+                    }
+                    if (gameIcon != null) {
+                        setImageDrawable(gameIcon)
+                    } else {
+                        setImageResource(R.drawable.ic_burnin)
+                        setColorFilter(Color.rgb(150, 150, 150))
+                    }
                 },
-                FrameLayout.LayoutParams(dp(40), dp(40), Gravity.CENTER)
+                FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER)
             )
             var dragging = false
             var startX = 0f
@@ -619,7 +631,6 @@ class BurnInGuard @Inject constructor(
         private const val TAG = "GameSpaceBurnIn"
         const val MODE_OVERLAY = 1
         const val MODE_BACKLIGHT = 2
-        private const val JITTER_MS = 60_000L
         private const val IDLE_POLL_MS = 5_000L
         private const val DOUBLE_PRESS_MS = 500L
         private const val LONG_PRESS_MS = 800L

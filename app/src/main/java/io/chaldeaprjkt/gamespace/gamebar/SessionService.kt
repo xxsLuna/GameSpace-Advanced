@@ -116,7 +116,14 @@ class SessionService : Hilt_SessionService() {
         }
 
         when (intent?.action) {
-            START -> startGameBar()
+            START -> {
+                // Mid-session game switches reach here without a fresh
+                // onGameBarReady: keep the guard's ring icon current.
+                intent.getStringExtra(EXTRA_PACKAGE_NAME)?.let {
+                    burnInGuard.sessionPackage = it
+                }
+                startGameBar()
+            }
             STOP -> stopSelf()
         }
         return START_NOT_STICKY
@@ -170,6 +177,7 @@ class SessionService : Hilt_SessionService() {
                 gameBar.onGameStart()
                 screenUtils.stayAwake = appSettings.stayAwake
                 screenUtils.lockGesture = appSettings.lockGesture
+                burnInGuard.sessionPackage = app
                 burnInGuard.onSessionStarted()
             } ?: run {
                 Log.e(TAG, "Command Intent is uninitialized. Stopping service.")
