@@ -613,7 +613,9 @@ class BurnInGuard @Inject constructor(
             }
             ring.layoutParams = LinearLayout.LayoutParams(ringSize, ringSize).apply {
                 gravity = Gravity.CENTER_HORIZONTAL
-                topMargin = dp(8)
+                // Sit the ring (and the app icon inside it) clearly below the
+                // clock/battery readout.
+                topMargin = dp(32)
             }
             return ring
         }

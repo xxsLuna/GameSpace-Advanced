@@ -155,8 +155,14 @@ class GameBarService : Hilt_GameBarService() {
         // Keep the handle clickable while the burn-in guard overlay (same
         // window type) is on screen: re-adding lifts it back above the guard,
         // so the panel — and the screen-protection tile — stays reachable.
+        // The hook fires exactly when the guard appears: locking while the
+        // tile panel is open (the tile itself is the usual way in) must close
+        // the panel and collapse the handle, or the lock screen shows the bar
+        // expanded on top of it.
         burnInGuard.onWindowShown = {
             if (::rootBarView.isInitialized && rootBarView.isAttachedToWindow) {
+                if (showPanel) showPanel = false
+                if (barExpanded) barExpanded = false
                 updateRootBarView()
             }
         }
