@@ -37,6 +37,16 @@
             android:layout_height="@dimen/actions_size" />
 
         <ImageButton
+            android:id="@+id/action_guard"
+            android:layout_width="@dimen/actions_size"
+            android:layout_height="@dimen/actions_size"
+            android:layout_marginTop="5dp"
+            android:padding="8dp"
+            android:scaleType="centerInside"
+            android:tint="@color/onBarBackground"
+            android:src="@drawable/ic_burnin" />
+
+        <ImageButton
             android:id="@+id/action_panel"
             android:layout_width="@dimen/actions_size"
             android:layout_height="@dimen/actions_size"

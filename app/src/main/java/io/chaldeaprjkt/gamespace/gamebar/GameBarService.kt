@@ -121,6 +121,10 @@ class GameBarService : Hilt_GameBarService() {
                     it.isVisible = value
                 }
             }
+            if (::rootBarView.isInitialized) {
+                rootBarView.findViewById<ImageButton>(R.id.action_guard)?.isSelected =
+                    burnInGuard.isActive
+            }
             updateBackground()
             updateContainerGaps()
         }
@@ -265,6 +269,7 @@ class GameBarService : Hilt_GameBarService() {
         dockCollapsedMenu()
 
         menuSwitcherButton()
+        guardButton()
         panelButton()
         screenshotButton()
         recorderButton()
@@ -391,6 +396,23 @@ class GameBarService : Hilt_GameBarService() {
         actionPanel.setOnLongClickListener {
             startActivity(Intent(this, SettingsActivity::class.java).setFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
             true
+        }
+    }
+
+    // Screen-protection toggle right on the handle's action row (same call
+    // as the panel tile). While guarded the hook above re-raises the collapsed
+    // handle, so this button is also the quick way back out without dragging
+    // the ring.
+    private fun guardButton() {
+        val actionGuard = rootBarView.findViewById<ImageButton>(R.id.action_guard)!!
+        actionGuard.alpha = appSettings.menuOpacity / 100f
+        actionGuard.isSelected = burnInGuard.isActive
+        actionGuard.setOnClickListener {
+            burnInGuard.toggle()
+            // toggle() posts activation; BurnInGuard runs on the same main
+            // looper, so by the time this lands the state is final.
+            handler.post { actionGuard.isSelected = burnInGuard.isActive }
+            barExpanded = false
         }
     }
 
