@@ -114,10 +114,18 @@ class BacklightController {
     fun restore() {
         val node = node ?: return
         val original = originalValue ?: run {
-            // Lost in a crash: if the panel somehow reads 0, push max so the
-            // user is not left with a black screen.
+            // Lost in a crash (or an orphan recovery from a fresh process):
+            // if the panel somehow reads 0 while the display stack wants it
+            // lit, push the user's own brightness back so the screen is not
+            // left black; the setting itself is the best guess at what the
+            // pipeline will assert next, max is only the last resort.
             if (RootShell.readNode(node)?.toIntOrNull() == 0) {
-                RootShell.writeNode(node, maxBrightness.toString())
+                val wanted = RootShell.settingsGet("system", "screen_brightness")
+                    ?.toIntOrNull()
+                    ?.coerceIn(previewLevel, maxBrightness)
+                    ?.toString()
+                    ?: maxBrightness.toString()
+                RootShell.writeNode(node, wanted)
             }
             return
         }

@@ -131,6 +131,15 @@ class BurnInGuard @Inject constructor(
     @Volatile
     private var releasingBySystemOff = false
 
+    /**
+     * Written while the guard holds anything (backlight, cpu caps, refresh
+     * pins) and deleted on release. A force-stop or crash skips
+     * [deactivateOnMain] entirely, and the fresh process has no in-memory
+     * undo list — this marker is what tells it at next session start that
+     * leftover dark panel / floor clocks / 60Hz pins are ours to recover.
+     */
+    private val stateMarker = java.io.File(context.filesDir, "burnin-guard-active")
+
     private val watchdog = Runnable {
         Log.i(TAG, "watchdog: releasing the guard after max lock time")
         deactivate()
@@ -141,6 +150,7 @@ class BurnInGuard @Inject constructor(
     /** Called by SessionService once the game bar is up: arms the idle timer. */
     fun onSessionStarted() {
         sessionActive = true
+        recoverOrphanedState()
         lastTouch = SystemClock.uptimeMillis()
         val watcherLive = watcher?.start() == true
         if (!watcherLive) {
@@ -203,6 +213,28 @@ class BurnInGuard @Inject constructor(
         deactivate()
     }
 
+    /**
+     * A force-stop or crash mid-guard skips the release path completely: the
+     * panel node stays at 0, the frequency policies keep the guard floor, the
+     * refresh pins keep 60, and the fresh process has no undo list for any of
+     * it (measured on begonia: force-stop during mode 2 left the backlight at
+     * 0 and both clusters pinned at their minimum). The marker file is the
+     * only thing that survives, so recovery keys off it and runs at session
+     * start — while not guarding, since guarding would own the state itself.
+     * The dark-node case additionally needs the interactive check: a screen
+     * that is simply asleep reads 0 too, and waking it is the framework's job.
+     */
+    private fun recoverOrphanedState() {
+        if (guarded || !stateMarker.exists()) return
+        Log.i(TAG, "orphaned guard state from a dead process: recovering")
+        if (power.isInteractive) backlightExec.execute { backlight.restore() }
+        ioScope.launch {
+            clocks.recoverCaps()
+            refresh.clearStaleLock()
+        }
+        runCatching { stateMarker.delete() }
+    }
+
     // ------------------------------------------------------------- activation
 
     /** Tile entry point: on -> off, off -> configured mode (overlay by default). */
@@ -230,6 +262,7 @@ class BurnInGuard @Inject constructor(
         }
         guarded = true
         val mode = preferredMode.coerceIn(MODE_OVERLAY, MODE_BACKLIGHT)
+        runCatching { stateMarker.writeText(mode.toString()) }
 
         if (screenOffReceiver == null) {
             screenOffReceiver = object : BroadcastReceiver() {
@@ -282,6 +315,7 @@ class BurnInGuard @Inject constructor(
         screenOffReceiver = null
         if (!guarded) return
         guarded = false
+        runCatching { stateMarker.delete() }
         window?.dismiss()
         window = null
         lastTouch = SystemClock.uptimeMillis()

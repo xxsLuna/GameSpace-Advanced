@@ -95,6 +95,22 @@ class ClockLimiter {
             )
         ).distinct()
 
+    /**
+     * The hardware maximum behind a scaling_max_freq node: cpuinfo_max_freq of
+     * one of its CPUs (per-cpu nodes keep it next door, policy nodes via
+     * affected_cpus). Null for nodes without one (GPU knobs) — callers fall
+     * back to the node's current value.
+     */
+    private fun hardwareCeiling(path: String): Long? {
+        val dir = path.substringBeforeLast('/')
+        RootShell.readNode("$dir/cpuinfo_max_freq")?.trim()?.toLongOrNull()
+            ?.let { return it }
+        val cpu = RootShell.readNode("$dir/affected_cpus")
+            ?.trim()?.split(Regex("\\s+"))?.firstOrNull() ?: return null
+        return RootShell.exec("cat /sys/devices/system/cpu/cpu$cpu/cpufreq/cpuinfo_max_freq 2>/dev/null")
+            ?.stdout?.trim()?.toLongOrNull()
+    }
+
     /** Maps policyN (ascending) to a PPM cluster id; PPM numbers clusters, not policies. */
     private fun ppmCluster(path: String): Int? {
         val match = Regex("policy(\\d+)").find(path) ?: return null
@@ -119,7 +135,7 @@ class ClockLimiter {
     }
 
     /**
-     * Caps every discovered clock node at [percent] of its current maximum.
+     * Caps every discovered clock node at [percent] of its hardware maximum.
      * Blocking: call on an IO thread.
      */
     fun limit(percent: Int) {
@@ -127,13 +143,18 @@ class ClockLimiter {
         val ppmReady = ppmAvailable()
         (cpuNodes() + gpuNodes()).forEach { path ->
             val current = RootShell.readNode(path)?.trim()?.toLongOrNull() ?: return@forEach
+            // Percent is always of the hardware maximum: if a previous guard
+            // died before restoring (or any other cap is in effect), the node
+            // does not read the true maximum, and capping 50% of a stale floor
+            // both restores a floor later and defeats the setting outright.
+            val ceiling = hardwareCeiling(path) ?: current
             val dir = path.substringBeforeLast('/')
             // The vendor floor: writing below it fails with EINVAL. CPU policies
             // expose scaling_min_freq, MTK GPU nodes gpu_min_clock (same unit).
             val floor = RootShell.readNode("$dir/scaling_min_freq")?.trim()?.toLongOrNull()
                 ?: RootShell.readNode("$dir/gpu_min_clock")?.trim()?.toLongOrNull()
                 ?: 1
-            val target = (current * pct / 100).coerceAtLeast(floor)
+            val target = (ceiling * pct / 100).coerceAtLeast(floor)
 
             RootShell.writeNode(path, target.toString())
             val readBack = RootShell.readNode(path)?.trim()?.toLongOrNull()
@@ -164,6 +185,32 @@ class ClockLimiter {
     fun restore() {
         changes.forEach { runCatching { it.restore() } }
         changes.clear()
+    }
+
+    /**
+     * Orphan recovery for a dead process: the in-memory undo list is gone, so
+     * frequency policies still sitting below their cluster's hardware maximum
+     * can only be leftovers of a guard that never released (measured on
+     * begonia: force-stop mid-guard left policy0 at 500 MHz and policy6 at
+     * 774 MHz). Push each policy back to cpuinfo_max_freq — a no-op while
+     * nothing is capped. GPU nodes are only ever written on devices that
+     * accept it (not begonia-class MTK); a lost GPU cap there waits for the
+     * next clean release, same as before.
+     */
+    fun recoverCaps() {
+        val script =
+            "i=0; for p in \$(ls -d /sys/devices/system/cpu/cpufreq/policy* 2>/dev/null | sort -V); do " +
+            "c=\$(cut -d' ' -f1 \$p/affected_cpus 2>/dev/null); " +
+            "m=\$(cat /sys/devices/system/cpu/cpu\$c/cpufreq/cpuinfo_max_freq 2>/dev/null); " +
+            "n=\$(cat \$p/scaling_max_freq 2>/dev/null); " +
+            "[ -n \"\$m\" ] && [ -n \"\$n\" ] && [ \"\$n\" != \"\$m\" ] && echo \$m > \$p/scaling_max_freq && echo \"\$p:\$n->\$m\"; " +
+            "i=\$((i+1)); done; " +
+            // A sysfs-only reset is not enough on MTK: caps that survived there
+            // went through the PPM user limit, and PowerHal re-asserts those.
+            "if [ -f $PPM_FILE ]; then j=0; while [ \$j -lt \$i ]; do echo \"\$j -1\" > $PPM_FILE; j=\$((j+1)); done; echo ppm-cleared:\$i; fi"
+        RootShell.exec(script)?.stdout?.takeIf { it.isNotBlank() }?.let {
+            Log.i(TAG, "orphaned cpu caps reset: ${it.trim()}")
+        }
     }
 
     companion object {

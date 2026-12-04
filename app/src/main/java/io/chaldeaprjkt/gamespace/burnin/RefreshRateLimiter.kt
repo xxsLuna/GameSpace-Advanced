@@ -33,6 +33,17 @@ class RefreshRateLimiter {
                 RootShell.settingsPut("system", "peak_refresh_rate", "60")
     }
 
+    /**
+     * Orphan recovery for a dead process: this instance never locked, so any
+     * refresh pins still in the settings are leftovers of the old process and
+     * deleting them restores stock behavior.
+     */
+    fun clearStaleLock() {
+        if (applied) return
+        RootShell.settingsDelete("system", "min_refresh_rate")
+        RootShell.settingsDelete("system", "peak_refresh_rate")
+    }
+
     fun restore() {
         if (!applied) return
         applied = false
