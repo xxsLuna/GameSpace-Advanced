@@ -132,7 +132,7 @@
             android:title="@string/burnin_lock_refresh_title" />
 
         <ListPreference
-            android:defaultValue="10"
+            android:defaultValue="0"
             android:entries="@array/burnin_maxlock_entries"
             android:entryValues="@array/burnin_maxlock_values"
             android:key="gamespace_burnin_max_lock"

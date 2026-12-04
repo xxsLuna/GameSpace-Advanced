@@ -115,6 +115,7 @@
     <string name="burnin_lock_refresh_title">Lock refresh rate to 60 Hz</string>
     <string name="burnin_lock_refresh_summary">Temporarily pins min/peak refresh rate while the guard is active</string>
     <string name="burnin_maxlock_title">Auto-release after</string>
+    <string name="burnin_maxlock_off">Never (stay off indefinitely)</string>
     <string name="burnin_maxlock_5">5 minutes</string>
     <string name="burnin_maxlock_10">10 minutes</string>
     <string name="burnin_maxlock_30">30 minutes</string>

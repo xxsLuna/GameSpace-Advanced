@@ -54,9 +54,16 @@ class BurnInSettings @Inject constructor(@ApplicationContext private val context
         get() = db.getBoolean(KEY_LOCK_REFRESH, false)
         set(value) = db.edit().putBoolean(KEY_LOCK_REFRESH, value).apply()
 
-    /** Hard auto-release timeout in minutes, so an abandoned lock never keeps the panel dark forever. */
+    /**
+     * Hard auto-release timeout in minutes; 0 (default) means the panel may
+     * stay dark indefinitely until the user releases. An auto-release also
+     * lights the panel, so a short default interrupts long unattended locks
+     * more often than it protects them — a process that dies while locked is
+     * covered by the marker-based recovery at the next session start instead,
+     * and the timeout stays available as an opt-in.
+     */
     var maxLockMinutes: Int
-        get() = db.getString(KEY_MAX_LOCK, "10")?.toIntOrNull() ?: 10
+        get() = db.getString(KEY_MAX_LOCK, "0")?.toIntOrNull() ?: 0
         set(value) = db.edit().putString(KEY_MAX_LOCK, value.toString()).apply()
 
     companion object {

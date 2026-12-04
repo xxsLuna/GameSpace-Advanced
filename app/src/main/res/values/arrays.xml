@@ -102,6 +102,7 @@
     </string-array>
 
     <string-array name="burnin_maxlock_entries" translatable="false">
+        <item>@string/burnin_maxlock_off</item>
         <item>@string/burnin_maxlock_5</item>
         <item>@string/burnin_maxlock_10</item>
         <item>@string/burnin_maxlock_30</item>
@@ -109,6 +110,7 @@
     </string-array>
 
     <string-array name="burnin_maxlock_values" translatable="false">
+        <item>0</item>
         <item>5</item>
         <item>10</item>
         <item>30</item>

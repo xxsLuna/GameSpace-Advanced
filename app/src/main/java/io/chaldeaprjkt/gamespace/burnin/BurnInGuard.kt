@@ -305,7 +305,10 @@ class BurnInGuard @Inject constructor(
                 refresh.lock()
             }
         }
-        handler.postDelayed(watchdog, settings.maxLockMinutes.coerceAtLeast(1) * 60_000L)
+        // Opt-in safety only: 0 (default) holds the guard until released, so
+        // an unattended lock is never interrupted by a forced re-light.
+        val maxLock = settings.maxLockMinutes
+        if (maxLock > 0) handler.postDelayed(watchdog, maxLock * 60_000L)
         Log.i(TAG, "burn-in guard active (mode=$mode)")
     }
 

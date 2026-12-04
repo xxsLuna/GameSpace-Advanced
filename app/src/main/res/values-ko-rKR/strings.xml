@@ -104,6 +104,7 @@
     <string name="burnin_lock_refresh_title">주사율 60Hz 임시 고정</string>
     <string name="burnin_lock_refresh_summary">가드 작동 중 최소/최대 주사율을 60Hz로 고정하고 해제 시 되돌립니다</string>
     <string name="burnin_maxlock_title">자동 복원 시간</string>
+    <string name="burnin_maxlock_off">없음 (무제한)</string>
     <string name="burnin_maxlock_5">5분</string>
     <string name="burnin_maxlock_10">10분</string>
     <string name="burnin_maxlock_30">30분</string>
