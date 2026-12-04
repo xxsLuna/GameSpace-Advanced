@@ -28,5 +28,6 @@
         <permission name="android.permission.MANAGE_GAME_MODE"/>
         <permission name="android.permission.WRITE_SECURE_SETTINGS"/>
         <permission name="android.permission.USER_ACTIVITY"/>
+        <permission name="android.permission.MONITOR_INPUT"/>
     </privapp-permissions>
 </permissions>

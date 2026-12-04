@@ -29,7 +29,13 @@ import java.util.concurrent.TimeUnit
  */
 object RootShell {
     private const val TAG = "GameSpaceRoot"
-    private const val TIMEOUT_SECONDS = 5L
+    // Generous because a first request can park on the Magisk grant dialog:
+    // while the SuperUser policy is "ask" (Magisk 31 numbers it QUERY=0; the
+    // legacy layout was QUERY=2), the su call blocks until the user answers,
+    // so a client timeout shorter than human reaction time denies the very
+    // request it is waiting for. Once the policy is ALLOW (=2 on Magisk 31),
+    // requests return instantly and this value no longer matters.
+    private const val TIMEOUT_SECONDS = 15L
 
     data class Output(val exitCode: Int, val stdout: String)
 
