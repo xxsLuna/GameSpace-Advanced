@@ -96,6 +96,15 @@ class BurnInGuard @Inject constructor(
     @Volatile
     private var guarded = false
 
+    /**
+     * uptimeMillis of the last release. The idle poll uses it to re-assert the
+     * restore for a short window afterwards, in case a re-blank task written
+     * while we were still guarded ran after the release restore on the single
+     * backlight executor and left the panel dark with nobody owning it.
+     */
+    @Volatile
+    private var releasedAt = 0L
+
     /** True while either mode is holding the panel. */
     val isActive: Boolean get() = guarded
 
@@ -169,33 +178,50 @@ class BurnInGuard @Inject constructor(
                     // The display stack can rewrite the brightness node behind
                     // our back (power key cycle, brightness re-apply). While we
                     // hold the guard outside a preview, node == 0 must hold.
+                    // The re-check inside the task matters: a release that
+                    // happened while this task sat queued has already written
+                    // its restore on the same executor, and going dark again
+                    // after it would strand the panel with the guard gone.
                     if (window?.shouldReblack() == true) {
-                        backlightExec.execute { backlight.setLevel(0) }
+                        backlightExec.execute { if (guarded) backlight.setLevel(0) }
                     }
-                } else if (minutes > 0 && settings.mode > 0) {
-                    if (!power.isInteractive) {
-                        // The screen is already off (timeout fired first): the
-                        // panel is doing its job, the fallback clock is gone
-                        // from the dump too, and the guard must not arm a
-                        // black-on-black state. Re-arm for the next wake.
-                        lastTouch = SystemClock.uptimeMillis()
-                        clockMisses = 0
-                        continue
+                } else {
+                    // Safety net for a dark panel nobody owns: a re-blank that
+                    // wrote zero just before the release flipped guarded, or a
+                    // vendor path that pushed 0 while the pipeline re-applied
+                    // brightness around the release. With no guard left nothing
+                    // else rewrites the node, so the panel looked dead until a
+                    // full screen cycle; re-run the restore for a short window
+                    // after every release (cheap no-op unless it reads 0).
+                    val sinceRelease = SystemClock.uptimeMillis() - releasedAt
+                    if (releasedAt != 0L && sinceRelease in 0..HEAL_WINDOW_MS && power.isInteractive) {
+                        backlightExec.execute { backlight.restore() }
                     }
-                    if (!watcherLive) {
-                        val act = PowerActivityClock.lastUserActivityUptime()
-                        if (act == null) {
-                            clockMisses++
-                            if (clockMisses >= 3) {
-                                Log.i(TAG, "idle clock unreadable while awake; auto-entry stays off")
-                                break
-                            }
+                    if (minutes > 0 && settings.mode > 0) {
+                        if (!power.isInteractive) {
+                            // The screen is already off (timeout fired first): the
+                            // panel is doing its job, the fallback clock is gone
+                            // from the dump too, and the guard must not arm a
+                            // black-on-black state. Re-arm for the next wake.
+                            lastTouch = SystemClock.uptimeMillis()
+                            clockMisses = 0
                             continue
                         }
-                        if (act > lastTouch) lastTouch = act
-                    }
-                    if (SystemClock.uptimeMillis() - lastTouch >= minutes * 60_000L) {
-                        activate(settings.mode)
+                        if (!watcherLive) {
+                            val act = PowerActivityClock.lastUserActivityUptime()
+                            if (act == null) {
+                                clockMisses++
+                                if (clockMisses >= 3) {
+                                    Log.i(TAG, "idle clock unreadable while awake; auto-entry stays off")
+                                    break
+                                }
+                                continue
+                            }
+                            if (act > lastTouch) lastTouch = act
+                        }
+                        if (SystemClock.uptimeMillis() - lastTouch >= minutes * 60_000L) {
+                            activate(settings.mode)
+                        }
                     }
                 }
             }
@@ -322,6 +348,7 @@ class BurnInGuard @Inject constructor(
         window?.dismiss()
         window = null
         lastTouch = SystemClock.uptimeMillis()
+        releasedAt = lastTouch
         backlightExec.execute { backlight.restore() }
         // If the release was triggered by the screen switching off (power key
         // during the guard), the user just asked for a dark screen: restoring
@@ -420,7 +447,11 @@ class BurnInGuard @Inject constructor(
         private val previewOff = Runnable {
             if (!previewLit) return@Runnable
             previewLit = false
-            if (backlightOn) backlightExec.execute { backlight.setLevel(0) }
+            // Same release race as the idle-loop re-blank: if the guard was
+            // dropped while this task sat queued (dismiss cannot cancel a
+            // task that is already on the executor), re-blanking after the
+            // restore would strand the panel dark with no guard in place.
+            if (backlightOn) backlightExec.execute { if (guarded) backlight.setLevel(0) }
         }
 
         fun confirmBacklight() {
@@ -688,6 +719,8 @@ class BurnInGuard @Inject constructor(
         private const val LONG_PRESS_MS = 800L
         /** How long the mode 2 touch preview keeps the panel dimly lit. */
         private const val PREVIEW_MS = 5_000L
+        /** Post-release window in which the poll re-asserts a stray-dark panel. */
+        private const val HEAL_WINDOW_MS = 30_000L
         /** Ring growth at which the drag-unlock fires (2.5x base size). */
         private const val UNLOCK_SCALE = 2.5f
     }
