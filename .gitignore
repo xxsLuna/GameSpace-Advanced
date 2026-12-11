@@ -14,3 +14,4 @@
 /settingslib-compat/build
 
 /magisk-module/system_ext/priv-app/GameSpace/*.apk
+.kotlin/
