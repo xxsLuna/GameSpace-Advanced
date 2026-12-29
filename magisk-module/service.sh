@@ -45,6 +45,15 @@ appops set io.chaldeaprjkt.gamespace SYSTEM_ALERT_WINDOW allow >/dev/null 2>&1
 UID=$(pm list packages -U io.chaldeaprjkt.gamespace 2>/dev/null |
         sed -n 's/^package:io.chaldeaprjkt.gamespace uid:\([0-9]*\)$/\1/p')
 if [ -n "$UID" ] && magisk -v >/dev/null 2>&1; then
-    # Magisk 27+: policies(uid, policy, until, ...) with policy 1 = allow.
-    magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES($UID,1,0,1,1)" >/dev/null 2>&1
+    # The su policy column is numbered differently by Magisk generation:
+    # legacy (up to v27) DENY=0 / ALLOW=1 / QUERY=2, but from the 30.x su
+    # rewrite QUERY=0 / DENY=1 / ALLOW=2 (measured on 31.1: writing the
+    # legacy ALLOW=1 there lands as DENY, so this boot-time pre-authorisation
+    # silently stripped root from the app on every reboot). Write whichever
+    # value means ALLOW on the installed generation; `-V` prints the numeric
+    # versionCode, and if the probe yields nothing assume the legacy layout.
+    VER=$(magisk -V 2>/dev/null | tr -dc '0-9')
+    ALLOW=1
+    [ "${VER:-0}" -ge 30000 ] && ALLOW=2
+    magisk --sqlite "INSERT OR REPLACE INTO policies (uid,policy,until,logging,notification) VALUES($UID,$ALLOW,0,1,1)" >/dev/null 2>&1
 fi
